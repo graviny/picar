@@ -83,6 +83,10 @@ def plan(omap, raw, inflated, start_xy, goal_xy, radius, pc):
     r = int(np.ceil(radius / omap.cell)) + 2
     ys, xs = slice(max(0, s[1] - r), s[1] + r + 1), slice(max(0, s[0] - r), s[0] + r + 1)
     occ[ys, xs] = raw[ys, xs]
+    # the cells under the robot are free by definition (it is standing there): lets it drive out even when
+    # it ended up inside a blocked zone (e.g. a box slot it swung into)
+    k = int(np.ceil(radius / omap.cell))
+    occ[max(0, s[1] - k):s[1] + k + 1, max(0, s[0] - k):s[0] + k + 1] = False
     occ[g[1], g[0]] = False
     cells = astar(occ, s, g)
     if cells is None:

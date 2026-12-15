@@ -35,7 +35,7 @@ robots:
     offset_forward_m: 0.026   # 태그 중심 → 뒷바퀴 축 중앙
     offset_left_m: 0.0
     heading_offset_deg: 0.0   # 태그 '위쪽 변'이 차 앞이 아니면 90/180/-90 (OpenCV 검출기로 바꾸며 90 -> 0)
-    radius_m: 0.12            # 장애물 팽창 / 다른 차가 볼 때의 크기
+    radius_m: 0.12            # 장애물 팽창 / 다른 차가 볼 때의 크기 (0.15로 키워도 칸 위로 들어가는 횟수는 같고 느려지기만 함)
     mask_radius_m: 0.20       # 깊이 지도에서 자기 몸 제외 반경
     min_turn_radius_m: 0.35   # 실측 0.32m + 여유
     steer_max_deg: 30
@@ -106,7 +106,7 @@ map:
   inflate_margin_m: 0.0     # 주황 폭 = 로봇 반경 + 이 값 (칸 중심 사이 실제 거리로 계산, 올림 없음)
 
 tasks:                      # t 키: 바닥 물건 찾기 -> 로봇 배정 -> 물건 앞으로
-  area: [-0.3, 3.3, -0.3, 2.25]    # xmin xmax ymin ymax: 태그 사각형보다 넓게(태그 선 위 상자도 잡게).
+  area: [-0.45, 3.3, -0.3, 2.25]    # xmin xmax ymin ymax: 태그 사각형보다 넓게(태그 선 위 상자도 잡게).
                                     # 오른쪽은 3.3까지: 그 너머에 놓인 종이·가위가 잡혀서 줄임
                                     # 위쪽(y 최대)만 태그에 맞춤: 그 너머는 벽 턱·빈백이라 물건이 아님
   min_cells: 4              # 5cm 칸 4개(100cm²) 미만은 무시 (종이 태그 잡음 등)
@@ -114,10 +114,15 @@ tasks:                      # t 키: 바닥 물건 찾기 -> 로봇 배정 -> �
   load_s: 3.0               # 물건을 집을 때와 칸에 내려놓을 때 각각 멈추는 시간
   # 창고 배치 (바닥 태그 사각형 기준): 아래 = 입고 물건, 왼쪽 = 로봇 대기, 가운데 세로줄 = 보관 칸,
   # 오른쪽 세로줄 = 출고 칸. 칸은 x 고정, y_from~y_to 를 step 간격으로 나눈 격자
-  storage:  {x: 1.6, y_from: 0.6, y_to: 1.8, step: 0.4}   # S1~S4
-  outbound: {x: 2.8, y_from: 0.6, y_to: 1.8, step: 0.4}   # O1~O4
+  storage:  {x: 1.6, y_from: 0.45, y_to: 1.95, step: 0.75}   # S1~S3: 바닥 태그 줄(y 0~2.2) 안에서 위아래로 넓게
+  outbound: {x: 2.8, y_from: 0.45, y_to: 1.95, step: 0.75}   # O1~O3
+  flow: store               # store = 보관 store_wait_s 뒤 출고 | order = 입고 store_wait_s 뒤 주문 생성, 그때 출고
+                            # crossdock = order + 동적 직접 출고(주문 있으면 보관 건너뛰고 출고, 운반 중 목적지 전환)
+                            # 실행할 때 python main.py --flow crossdock 처럼 고름
+  xdock_margin: 0.8         # crossdock: 직접 출고 시간이 (보관 경유 시간 × 이 값)보다 작을 때만 직접 출고
   policy: eta               # 배정 방식: eta = 이동 시간 합 최소 / random = 무작위 (비교용). 실행 중 p 키로 전환
   random_seed: 0            # random 방식의 난수 시드
+  slot_block_m: 0.15        # S·O 칸은 모두 이 반지름만큼 장애물 (로봇이 그 위로 안 지나가고, 칸 옆에서 집고 내려놓음)
   store_wait_s: 10          # 보관 칸에 놓인 뒤 이 시간이 지나면 출고 작업 생성
   color_sat_min: 85         # t: 이보다 진한 색 점도 물건 (펜 뚜껑처럼 깊이로 안 잡히는 납작한 것). 실측 바닥 47~63, 뚜껑 113~141
                             #    95면 빨간 펜 뚜껑을 60%만 잡음, 85면 100% (가짜 0)
