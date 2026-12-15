@@ -1,0 +1,158 @@
+# 좌표계: 바닥 평면, 단위 m. 원점 = 13번 태그 중심, +x = 12번 태그 방향, z = 위(카메라 쪽).
+# 헤딩 θ = x축 기준 반시계(+). 조향/회전 + = 왼쪽(반시계).
+
+camera:            # USB3 기준 30fps. USB2로 잡히면 아래 usb2 값으로 자동 전환
+  color_w: 1280
+  color_h: 720
+  depth_w: 848      # 16:9 so depth covers the whole 1280x720 color view (4:3 left both sides blind)
+  depth_h: 480
+  fps: 30
+  usb2: {depth_w: 480, depth_h: 270, fps: 15}   # USB2.1은 대역폭이 모자라 이 이상 안 됨
+
+calib_file: calib.npz
+
+floor_tags:        # 바닥 기준 태그 = ArUco DICT_4X4_50
+  dict: DICT_4X4_50  # 화면 기준 12 좌상 / 13 우상 / 10 우하 / 11 좌하
+  ids: [10, 11, 12, 13]
+  origin_id: 13      # 원점
+  x_axis_id: 12      # +x 방향 (축척은 깊이로 계산. 측정: 13-12 3.01m, 12-11 1.70m, 13-10 1.91m)
+
+tracking:
+  pose_alpha: 0.6           # 지수평활 (1 = 필터 없음)
+  lost_timeout_s: 0.5       # 태그가 이 시간 이상 안 보이면 그 차는 정지
+
+cmd_hz: 20
+
+# 차량 목록. 키보드 1, 2 로 클릭할 차를 고른다. control: 에 공통 control 값을 차별로 덮어쓸 수 있다.
+robots:
+  - name: B2                # 기존 PiCar-B2: 앞바퀴 조향 + 뒷바퀴 구동
+    url: "ws://100.72.101.76:8765"     # Tailscale (같은 Wi-Fi면 ws://10.107.14.247:8765)
+    drive: ackermann
+    home: [0.35, 1.55]        # 대기 위치 (왼쪽에 나란히: 위 B2, 가운데 4WD, 아래 청소기)
+    tag_dict: DICT_APRILTAG_36h11
+    tag_id: 422
+    tag_height_m: 0.11        # 바닥 → 태그 면 높이 (시차 보정)
+    offset_forward_m: 0.026   # 태그 중심 → 뒷바퀴 축 중앙
+    offset_left_m: 0.0
+    heading_offset_deg: 0.0   # 태그 '위쪽 변'이 차 앞이 아니면 90/180/-90 (OpenCV 검출기로 바꾸며 90 -> 0)
+    radius_m: 0.12            # 장애물 팽창 / 다른 차가 볼 때의 크기
+    mask_radius_m: 0.20       # 깊이 지도에서 자기 몸 제외 반경
+    min_turn_radius_m: 0.35   # 실측 0.32m + 여유
+    steer_max_deg: 30
+    steer_gain: 1.0           # 조향 작으면 1.2~1.5, 지그재그면 0.8
+    est_speed_mps: 0.5        # 배정용 예상 속도 시작값. 주행하며 실측으로 계속 갱신됨 (화면 v~)
+    est_turn_dps: 60          # 배정용: 물건 쪽으로 방향 돌리는 속도 (제자리 회전 불가라 느리게)
+    control: {speed_cruise: 60, speed_min: 45, speed_max: 60, speed_reverse: 45}   # 서버 상한 60
+
+  - name: 4WD               # 새 PiCar-4WD: 서보 없음, 좌우 바퀴 속도 차로 방향 전환 (제자리 회전 가능)
+    url: "ws://100.71.206.93:8765"
+    drive: differential
+    home: [0.35, 1.0]
+    cmd_format: speed_steer   # speed_steer: {"speed","steer"} (steer = 회전, + 왼쪽) / left_right: {"left","right"}
+    tag_dict: DICT_4X4_50
+    tag_id: 1
+    tag_height_m: 0.12        # 실측해서 넣을 것
+    offset_forward_m: 0.0     # 태그 중심 → 차체 중앙(회전 중심)
+    offset_left_m: 0.0
+    heading_offset_deg: 0.0   # 수동 조종으로 앞으로 보내 보고 화살표가 다르면 90/180/-90
+    radius_m: 0.13
+    mask_radius_m: 0.20
+    # 4WD 서버: left = speed − 2·steer, right = speed + 2·steer (TURN_GAIN 2.0), 좌우 각각 ±60에서 자름
+    turn_max: 25              # 회전 명령 최대값 (바퀴 ±50%)
+    turn_min: 15              # 실측: 바퀴 ±30% 미만이면 제자리 회전 안 됨 -> steer 15부터 돎
+    turn_kp: 0.4              # 회전 명령 = kp × 헤딩 오차(도). 서버가 2배로 키우므로 낮게
+    turn_in_place_deg: 40     # 헤딩 오차가 이보다 크면 멈춰서 제자리 회전
+    sim_yaw_dps_at_max: 120   # --sim 전용: turn_max 일 때 초당 회전각
+    est_speed_mps: 0.35
+    est_turn_dps: 90
+    control: {speed_cruise: 45, speed_min: 30, speed_max: 60}   # 서버 max_speed 60. 직진 30은 실측으로 움직임
+
+  - name: VAC               # 샤오미 1세대 로봇청소기 (miIO, 노트북과 같은 Wi-Fi 필요). 제자리 회전 가능
+    kind: vacuum
+    home: [0.4, 0.42]
+    ip: 172.24.230.60         # 토큰은 여기 쓰지 말 것: 실행 때 입력하거나 환경변수 VACUUM_TOKEN
+    drive: differential
+    vacuum_max_mps: 0.10      # speed 100% = 이 속도 (vacuum_control 코드 상한 0.1 m/s)
+    turn_sign: 1              # 회전이 반대면 -1
+    tag_dict: DICT_4X4_50
+    tag_id: 0
+    tag_height_m: 0.08        # 깊이로 측정 (마커 면 높이)
+    offset_forward_m: 0.0     # 마커 중심 = 청소기 중심
+    offset_left_m: 0.0
+    heading_offset_deg: 0.0   # vacuum_control 과 같은 기준: 마커 위쪽 변 = 정면
+    radius_m: 0.18            # 청소기 반경 약 17.5cm
+    mask_radius_m: 0.24
+    turn_max: 30              # 회전 명령 = 도/초 (청소기 상한 30)
+    turn_min: 10
+    turn_kp: 0.8              # 회전(도/초) = kp × 헤딩 오차(도)
+    turn_in_place_deg: 30
+    sim_yaw_dps_at_max: 30    # --sim 전용
+    sim_mps_at_100: 0.10      # --sim 전용
+    est_speed_mps: 0.08
+    est_turn_dps: 25
+    est_start_s: 6.0          # 멈춰 있다 출발하면 수동 모드 진입·준비 시간이 붙음
+    control: {speed_cruise: 80, speed_min: 40, speed_max: 100, speed_reverse: 50, goal_tol_m: 0.12}
+
+map:
+  x_range: [-0.4, 3.6]      # 보정 결과: 13(0,0) 12(3.15,0) 11(3.10,2.09) 10(-0.05,1.96)
+  y_range: [-0.4, 2.5]
+  cell_m: 0.05
+  obstacle_height_m: 0.06   # 실측: 7cm면 높이 6~7cm인 작은 상자를 놓치고, 5cm 이하는 상자끼리 붙고 가짜가 늘어남
+  max_height_m: 1.5
+  stride: 4                 # 깊이 픽셀 서브샘플
+  min_points: 3             # 셀당 최소 점 수
+  history: 5                # 최근 N프레임 중
+  min_hits: 3               #   M프레임 이상 점유돼야 장애물
+  inflate_margin_m: 0.0     # 주황 폭 = 로봇 반경 + 이 값 (칸 중심 사이 실제 거리로 계산, 올림 없음)
+
+tasks:                      # t 키: 바닥 물건 찾기 -> 로봇 배정 -> 물건 앞으로
+  area: [-0.3, 3.3, -0.3, 2.25]    # xmin xmax ymin ymax: 태그 사각형보다 넓게(태그 선 위 상자도 잡게).
+                                    # 오른쪽은 3.3까지: 그 너머에 놓인 종이·가위가 잡혀서 줄임
+                                    # 위쪽(y 최대)만 태그에 맞춤: 그 너머는 벽 턱·빈백이라 물건이 아님
+  min_cells: 4              # 5cm 칸 4개(100cm²) 미만은 무시 (종이 태그 잡음 등)
+  gap_m: 0.08               # 물건 가장자리와 로봇 사이 여유
+  load_s: 3.0               # 물건을 집을 때와 칸에 내려놓을 때 각각 멈추는 시간
+  # 창고 배치 (바닥 태그 사각형 기준): 아래 = 입고 물건, 왼쪽 = 로봇 대기, 가운데 세로줄 = 보관 칸,
+  # 오른쪽 세로줄 = 출고 칸. 칸은 x 고정, y_from~y_to 를 step 간격으로 나눈 격자
+  storage:  {x: 1.6, y_from: 0.6, y_to: 1.8, step: 0.4}   # S1~S4
+  outbound: {x: 2.8, y_from: 0.6, y_to: 1.8, step: 0.4}   # O1~O4
+  policy: eta               # 배정 방식: eta = 이동 시간 합 최소 / random = 무작위 (비교용). 실행 중 p 키로 전환
+  random_seed: 0            # random 방식의 난수 시드
+  store_wait_s: 10          # 보관 칸에 놓인 뒤 이 시간이 지나면 출고 작업 생성
+  color_sat_min: 85         # t: 이보다 진한 색 점도 물건 (펜 뚜껑처럼 깊이로 안 잡히는 납작한 것). 실측 바닥 47~63, 뚜껑 113~141
+                            #    95면 빨간 펜 뚜껑을 60%만 잡음, 85면 100% (가짜 0)
+  dark_v_max: 60            # 이보다 어두운 점도 물건 (검은 종이 33). 실측 빈 바닥 밝기 80~148
+  bright_v_min: 175         # 이보다 밝은 점도 물건 (흰 종이 207)
+  color_min_px: 6          # 그 색 점의 최소 픽셀 수 (2.5m에서 1cm ≈ 2.5px)
+  floor_tag_ignore_m: 0.25 # t: 바닥 태그 중심에서 이 거리 안의 덩어리는 무시 (인쇄 종이 위 깊이 튐)
+  same_item_m: 0.2        # t: 이미 아는 물건·내려놓은 자리에서 이 거리 안의 덩어리는 새 물건이 아님
+
+planner:
+  resample_m: 0.05
+  smooth_iters: 100
+  replan_dev_m: 0.30
+  check_every_s: 0.5
+
+control:                    # 공통 기본값 (차별 control: 이 덮어씀)
+  lookahead_min_m: 0.20
+  lookahead_max_m: 0.35
+  speed_cruise: 50
+  speed_min: 35
+  speed_max: 60
+  speed_reverse: 40         # B2 후진 속도 (뒤쪽은 초음파가 없어 카메라 지도로만 확인)
+  reverse_max_m: 0.40       # B2 한 번에 후진할 최대 거리
+  slow_radius_m: 0.40
+  goal_tol_m: 0.10
+  deadlock_s: 4.0           # 다른 로봇을 이만큼 기다리면 경로 재계산, 서로 막혔으면 목록 뒤 로봇이 후진해 비켜 줌
+  robot_gap_m: 0.10         # 다른 차와 이 간격보다 가까워지면 그쪽으로는 안 감
+  stall_s: 1.5              # 전진 명령 중 이 시간 동안
+  stall_move_m: 0.03        #   이만큼도 못 움직이면 '멈춤'으로 판단
+  recover_m: 0.25           # 멈춤이면 이만큼 후진한 뒤 경로를 다시 계산
+  recover_timeout_s: 2.5    # 후진이 이 시간 안에 안 끝나도 그만두고 다시 계산
+  battery_warn_v: 6.5
+  blocked_count: 3
+  blocked_window_s: 10
+  temp_obstacle_s: 20
+
+sim:
+  mps_at_100: 1.0           # --sim 모드: speed 100% 일 때 m/s

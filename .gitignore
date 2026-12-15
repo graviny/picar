@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+# 청소기 코드용 가상환경 (280MB, 각자 다시 만들 것)
+vacuum_control/.venv-camera/
+# 실행 기록·통신 번호 (실행할 때마다 생김)
+runtime/
+vacuum_control/runtime/
+vacuum_control/output/
+# 이전 보정 백업
+calib_prev.npz
