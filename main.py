@@ -1,5 +1,6 @@
 """Several PiCars on one floor: click a point -> A* -> path following -> that car.
 keys: 1/2/3 = select car | click = goal for the selected car | space = stop/resume all
+      l / Enter = [적재 완료]/[하역 완료] for the selected car (same as the phone button, see hmi.py)
       t = register NEW inbound boxes; free robots take them (least travel time) to a free storage slot
           (middle column); after store_wait_s each stored box is taken to a free outbound slot (right column)
       o = outbound truck left (right column cleared) | a/s/d/f = only O1/O2/O3/O4 left
@@ -25,6 +26,7 @@ import yaml
 import calib
 from camera import Camera
 from controller import make_follower
+from hmi import HMI
 from localization import Localizer, TagDetector
 from obstacle_map import ObstacleMap
 from picar_client import PicarClient, SimCar, VacuumClient
@@ -57,6 +59,8 @@ class Robot:
         self.nopath_since = None                      # no path since (deadlock breaking)
         self.job = None                               # t: {'label', 'phase': to_item/loading/to_drop/done, 'drop', 'until'}
         self.load_s = cfg['tasks']['load_s']
+        self.confirm = cfg['tasks'].get('confirm', 'timer')          # button: wait for the worker's button
+        self.depart_s = cfg['tasks'].get('depart_delay_s', 1.0)      # green light -> start driving after this
         self.home = tuple(r['home'])                  # waiting spot (left side of the floor)
         self.speed_est = r['est_speed_mps']           # m/s, refined online from how fast it actually moves
         self.prev, self.last_cmd, self.odo = None, (0, 0), 0.0
@@ -264,7 +268,7 @@ def scan_now(robots, omap, cfg, S, img, cal):
     tc = cfg['tasks']
     masks = [(*R.pose[:2], R.r['mask_radius_m'] + 0.05) for R in robots if R.pose is not None]
     vivid = S['vivid'] if S.get('vivid') is not None else vivid_mask(img, tc['color_sat_min'], tc['dark_v_max'], tc['bright_v_min'])
-    colors = find_color_items(vivid >= 0.3, cal, tc['area'], masks, tc['color_min_px'])
+    colors = find_color_items(vivid >= 0.3, cal, tc.get('inbound_area') or tc['area'], masks, tc['color_min_px'])
     scan_items(robots, omap, tc, S, list(S.get('floor_tags', {}).values()), colors)
 
 
@@ -275,9 +279,11 @@ def scan_items(robots, omap, tc, S, tags_xy=(), color_items=()):
     between pink/red/orange/gray with the light and the visible face, even after white-balancing."""
     items = S.setdefault('items', [])
     # boxes we already know (incl. ones sitting in slots) and slots a box is on its way to
-    known = [it['xy'] for it in items if it['state'] != 'gone'] + [it['target'] for it in items if it['target']]
-    known += [sp['xy'] for sp in S.get('spawn', [])]   # the physical demo boxes stay put at the bottom
-    found = find_items(omap, tc['area'], tc['min_cells'])
+    known = [it['xy'] for it in items if it['state'] != 'gone' and not it.get('carried')]
+    known += [it['target'] for it in items if it['target']]
+    if tc.get('confirm') != 'button':                # timer mode: the physical demo boxes stay put at the bottom.
+        known += [sp['xy'] for sp in S.get('spawn', [])]   # button mode: people really move them, a box there is new
+    found = find_items(omap, tc.get('inbound_area') or tc['area'], tc['min_cells'])
     found += [c for c in color_items if all(math.dist(c[:2], d[:2]) > max(d[2], 0.1) for d in found)]  # same thing seen twice
     found.sort(key=lambda f: f[0])                   # left to right on screen: A, B, C... and keys 5, 6, 7...
     new = 0
@@ -297,6 +303,7 @@ def scan_items(robots, omap, tc, S, tags_xy=(), color_items=()):
     for R in robots:                                 # t = hand every robot back to autonomy
         R.manual, R.man = False, [0, 0]
     S['task_msg'] = f"t: {new} new item(s), {sum(it['state'] == 'inbound' for it in items)} inbound waiting"
+    S['last_scan'] = (S.get('now', 0.0), [it['label'] for it in items[len(items) - new:]])
 
 
 def respawn(S, k):
@@ -315,6 +322,14 @@ def respawn(S, k):
     items.append({'xy': sp['xy'], 'r': sp['r'], 'label': label, 'state': 'inbound', 'robot': None,
                   'slot': None, 'target': None, 'since': 0.0, 't_in': S.get('now', 0.0)})
     S['task_msg'], S['paused'] = f'demo box #{k + 1} re-added as {label}', False
+
+
+def truck_left(S):
+    """o key / [트럭 출발]: every shipped box left with the truck, the outbound column is empty again."""
+    gone = [it for it in S.get('items', []) if it['state'] == 'shipped']
+    for it in gone:
+        it.update(state='gone', slot=None)
+    S['task_msg'] = f'truck left with {len(gone)} box(es)'
 
 
 def ship_out(S, k):
@@ -392,7 +407,8 @@ def dispatch(robots, omap, tc, S, now):
         it.setdefault('who', []).append(name)
         eta_s = R.travel_time(it['xy'])                # before the job is set (start-up cost depends on it)
         R.set_goal(goal)
-        R.job = {'item': it, 'label': it['label'], 'phase': 'to_item', 'drop': drop, 'until': 0.0}
+        R.job = {'item': it, 'label': it['label'], 'phase': 'to_item', 'drop': drop, 'until': 0.0,
+                 'from': it['slot']}                 # pick-up slot (None = inbound area), for the worker screen
         R.msg = f"-> {it['label']} for {column} (eta {eta_s:.0f}s)"
 
 
@@ -451,14 +467,132 @@ def advance_job(R, now):
     j = R.job
     if j is None:
         return
-    if j['phase'] == 'to_item':
-        j['phase'], j['until'] = 'loading', now + R.load_s
-        R.msg = f"picking up {j['label']} ({R.load_s:.0f} s)"
-    elif j['phase'] == 'to_drop':
-        j['phase'], j['until'] = 'unloading', now + R.load_s
-        R.msg = f"putting down {j['label']} ({R.load_s:.0f} s)"
+    wait = math.inf if R.confirm == 'button' else R.load_s
+    if j['phase'] in ('to_item', 'to_drop'):
+        j['phase'] = 'loading' if j['phase'] == 'to_item' else 'unloading'
+        j['until'], j['ok'] = now + wait, None
+        verb = 'LOAD' if j['phase'] == 'loading' else 'UNLOAD'
+        R.msg = f"WAIT {verb} {j['label']}: " + ('press button (phone / l key)' if wait == math.inf else f'{wait:.0f} s')
     elif j['phase'] == 'to_home':
         R.job, R.msg = None, 'waiting at home'
+
+
+def confirm_job(R, now):
+    """Worker pressed [적재 완료]/[하역 완료] (phone, physical button or l key): green, then go after depart_s."""
+    j = R.job
+    if j is None or j['phase'] not in ('loading', 'unloading') or j.get('ok') is not None:
+        return False
+    j['ok'], j['until'] = now, min(j['until'], now + R.depart_s)
+    j['item']['carried'] = j['phase'] == 'loading'   # on the robot now (off it again after unloading)
+    R.msg = f"{'LOADED' if j['phase'] == 'loading' else 'UNLOADED'} {j['label']} -> go in {R.depart_s:.0f} s"
+    return True
+
+
+def slot_name(S, xy):
+    for column, tag in (('storage', 'S'), ('outbound', 'O')):
+        for k, s in enumerate(S['slots'][column]):
+            if xy is not None and math.dist(s, xy) < 1e-6:
+                return f'{tag}{k + 1}'
+    return '입고장'
+
+
+def hmi_rows(robots, S):
+    """What the worker's phone shows for each robot (Korean is fine here: the browser draws it, not cv2)."""
+    rows = []
+    for R in robots:
+        j, state, phase, text = R.job, 'idle', '', '대기 중'
+        route = {'box': '', 'src': '', 'dst': '', 'at': ''}       # at = where the robot stands while waiting
+        if j is not None and j['item'] is not None:
+            it = j['item']
+            outbound = it['state'] == 'to_outbound'
+            src = ('보관 칸 ' if j.get('from') else '') + slot_name(S, j.get('from'))
+            dst = ('출고 칸 ' if outbound else '보관 칸 ') + slot_name(S, it['target'])
+            box = f"박스 {j['label']}"
+            phase = ('보관' if j.get('from') else '입고') + (' → 출고' if outbound else ' → 보관')
+            route = {'box': j['label'], 'src': src, 'dst': dst,
+                     'at': src if j['phase'] in ('to_item', 'loading') else dst}
+            if j['phase'] == 'to_item':
+                state, text = 'moving', f'{src} → {box} 가지러 이동 중'
+            elif j['phase'] == 'to_drop':
+                state, text = 'moving', f'{box} 싣고 → {dst} 이동 중'
+            elif j.get('ok') is not None:
+                state, text = 'go', ('적재 확인!' if j['phase'] == 'loading' else '하역 확인!') + f' {R.depart_s:.0f}초 후 출발'
+            elif j['phase'] == 'loading':
+                state, text = 'wait_load', f'[{src}] {box} 로봇에 적재 후 버튼을 눌러 주세요'
+            elif j['phase'] == 'unloading':
+                state, text = 'wait_unload', f'[{dst}] {box} 내려놓은 뒤 버튼을 눌러 주세요'
+        elif j is not None and j['phase'] == 'to_home':
+            state, text = 'moving', '대기 위치로 복귀 중'
+            route = {'box': '', 'src': '', 'dst': '대기 위치', 'at': ''}
+        rows.append({'name': R.name, 'state': state, 'phase': phase, 'text': text, 'depart_s': R.depart_s,
+                     'online': R.car is not None and R.car.connected, 'alert': robot_alert(R), **route})
+    return rows
+
+
+def robot_alert(R):
+    """Something the worker must fix by hand, in plain words (empty = fine)."""
+    if R.car is None:
+        return '카메라가 로봇 태그를 아직 못 찾음'
+    if not R.car.connected:
+        return '로봇과 연결 끊김'
+    if R.pose is None:
+        return '위치를 잃음: 로봇 위 태그가 가려졌는지 확인'
+    bat = R.car.status.get('battery_v')
+    if bat is not None and bat < R.c['battery_warn_v']:
+        return f'배터리 부족 ({bat:.1f} V)'
+    if 'BLOCKED' in R.msg or 'NO PATH' in R.msg or 'rear blocked' in R.msg:
+        return '길이 막힘: 로봇 앞 장애물을 치워 주세요'
+    return ''
+
+
+def hmi_items(robots, S, now):
+    """Item list for the worker screen, newest first, plus the counts in the header."""
+    jobs = {R.name: R.job for R in robots if R.job is not None and R.job['item'] is not None}
+    out = []
+    for it in reversed(S.get('items', [])):
+        st = it['state']
+        if st == 'gone':
+            continue
+        j = jobs.get(it['robot']) if it['robot'] else None
+        where = slot_name(S, it['slot']) if it['slot'] else '입고장'
+        to = slot_name(S, it['target']) if it['target'] else ''
+        if st == 'inbound':
+            stage, note = '입고', '로봇 배정 기다리는 중'
+        elif st == 'stored':                         # same countdown as the camera screen (depends on --flow)
+            ref = it['since'] if S['flow'] == 'store' else it['t_in']
+            stage, note = '보관', f"출고까지 {max(0.0, S['store_wait_s'] - (now - ref)):.0f}초"
+        elif st == 'outbound':
+            stage, note = '보관', '출고할 로봇 기다리는 중'
+        elif st == 'shipped':
+            stage, note = '출고', '트럭 기다리는 중'
+        else:                                            # to_storage / to_outbound: a robot is on it
+            stage = '입고' if st == 'to_storage' or it.get('direct') else '보관'
+            phase = j['phase'] if j else ''
+            note = {'to_item': f"{it['robot']} 오는 중", 'loading': f"{it['robot']}에 적재 기다리는 중",
+                    'to_drop': f"{it['robot']}가 운반 중", 'unloading': f"{to}에 하역 기다리는 중"}.get(phase, '')
+            if it.get('direct'):
+                note += ' (직접 출고)'
+            if phase in ('to_drop', 'unloading'):
+                stage, where = '이동', it['robot']
+        out.append({'label': it['label'], 'stage': stage, 'where': where, 'to': to, 'note': note,
+                    'new': now - it.get('t_in', -99) < 4.0})
+    items = S.get('items', [])
+    counts = {'in': sum(i['state'] in ('inbound', 'to_storage') for i in items),
+              'stored': sum(i['state'] in ('stored', 'outbound', 'to_outbound') for i in items),
+              'out': sum(i['state'] == 'shipped' for i in items),
+              'gone': sum(i['state'] == 'gone' for i in items)}
+    return out, counts
+
+
+def hmi_state(robots, S, now):
+    items, counts = hmi_items(robots, S, now)
+    taken = {s for it in S.get('items', []) if it['state'] != 'gone' for s in (it['slot'], it['target']) if s}
+    scan = S.get('last_scan')
+    return {'robots': hmi_rows(robots, S), 'items': items, 'counts': counts, 'paused': S['paused'],
+            'scanning': S.get('scan_at') is not None,
+            'scan': None if scan is None or now - scan[0] > 6 else scan[1],
+            'outbound_full': all(s in taken for s in S['slots']['outbound']),
+            'storage_full': all(s in taken for s in S['slots']['storage'])}
 
 
 def job_tick(R, now):
@@ -468,11 +602,12 @@ def job_tick(R, now):
         return
     if j['phase'] == 'loading':
         j['item']['slot'] = None                     # picked up: its old slot is empty now (no longer blocked)
+        j['item']['carried'] = True                  # timer mode: the box counts as loaded when the wait ends
         R.set_goal(j['drop'])
         j['phase'], R.msg = 'to_drop', f"carrying {j['label']} -> {j['item']['state'][3:]}"
     elif j['phase'] == 'unloading':
         it = j['item']                               # the person now moves the box into the target slot
-        it.update(state='stored' if it['state'] == 'to_storage' else 'shipped', xy=it['target'],
+        it.update(state='stored' if it['state'] == 'to_storage' else 'shipped', xy=it['target'], carried=False,
                   slot=it['target'], target=None, robot=None, since=now)
         it['t_' + it['state']] = now                 # t_stored / t_shipped, for the policy comparison
         R.set_goal(R.home)
@@ -566,7 +701,8 @@ def draw(img, cal, omap, robots, active, paused, fps, S):
             u, v = P(it['target'])
             cv2.rectangle(img, (u - 14, v - 14), (u + 14, v + 14), col, 2)
             cv2.putText(img, it['label'], (u - 6, v + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
-    lines = [f"fps {fps:.1f}  selected [{active + 1}] {R.name}  {'PAUSED (space)' if paused else ''}  {S.get('task_msg', '')}",
+    lines = [f"fps {fps:.1f}  selected [{active + 1}] {R.name}  {'PAUSED (space)' if paused else ''}  {S.get('task_msg', '')}"
+             + (f"  HMI {S['hmi_url']}" if S.get('hmi_url') else ''),
              S.get('metrics', '')]
     for i, o in enumerate(robots):
         if o.car is None:
@@ -580,6 +716,10 @@ def draw(img, cal, omap, robots, active, paused, fps, S):
             cv2.circle(img, P(o.la), 6, o.color, -1)
         if o.loc.corners is not None:
             cv2.polylines(img, [o.loc.corners.astype(np.int32)], True, o.color, 2 if i == active else 1)
+        if o.pose is not None and o.job is not None and o.job['phase'] in ('loading', 'unloading'):
+            ok = o.job.get('ok') is not None          # yellow blinking = waiting for the worker, green = confirmed
+            if ok or int(S['now'] * 2.5) % 2 == 0:
+                cv2.circle(img, P(o.pose[:2]), 34, (0, 220, 0) if ok else (0, 210, 255), 5, cv2.LINE_AA)
         if o.pose is not None:
             x, y, th = o.pose
             tip = P((x + 0.25 * math.cos(th), y + 0.25 * math.sin(th)))
@@ -621,14 +761,19 @@ def main():
                     help='store: ship store_wait_s after storing | order: an order is released store_wait_s after '
                          'arrival, stored boxes ship then | crossdock: like order + dynamic direct outbound '
                          '(skip storage when the order is already there, redirect in transit) (default: config tasks.flow)')
+    ap.add_argument('--confirm', choices=['timer', 'button'],
+                    help='timer: leave load_s after arriving | button: wait for the worker\'s [적재/하역 완료] '
+                         '(phone page, gpio_button.py or l key) (default: config tasks.confirm)')
     a = ap.parse_args()
     cfg = yaml.safe_load(open(a.config, encoding='utf-8'))
+    if a.confirm:
+        cfg['tasks']['confirm'] = a.confirm
     if not os.path.exists(cfg['calib_file']):
         sys.exit('no calibration: run  python calib.py  first')
     cal = calib.load(cfg['calib_file'])
     cc = cfg['camera']
 
-    robots, cam, last = [], None, None
+    robots, cam, last, hmi = [], None, None, None
     tcfg = cfg['tasks']
     S = dict(active=0, paused=False, now=0.0, store_wait_s=tcfg['store_wait_s'],
              slots={'storage': slot_grid(tcfg['storage']), 'outbound': slot_grid(tcfg['outbound'])},
@@ -644,6 +789,11 @@ def main():
         for g in a.goal:
             name, xy = g.split(':')
             next(R for R in robots if R.name == name).set_goal(tuple(map(float, xy.split(','))))
+        if tcfg.get('hmi_port'):
+            hmi = HMI(tcfg['hmi_port'])
+            S['hmi_url'] = hmi.urls()[0]
+            print('worker HMI (open on the phone / tablet):', '  '.join(hmi.urls()),
+                  ' | one robot full screen: add ?robot=' + robots[0].name)
         cam = Camera(cc)
         tags = TagDetector([r['tag_dict'] for r in cfg['robots']] + [cfg['floor_tags']['dict']])
         omap = ObstacleMap(cfg, cal, (cc['color_h'], cc['color_w']))
@@ -675,6 +825,20 @@ def main():
             S['now'] = now
             if not S['paused']:
                 dispatch(live, omap, cfg['tasks'], S, now)   # queued jobs -> robots that just became free
+            if hmi is not None:
+                for name in hmi.confirms():
+                    confirm_job(next(o for o in robots if o.name == name), now)
+                for do in hmi.actions():
+                    if do == 'scan' and S.get('scan_at') is None:
+                        # wait a moment: the worker who just put the box down is still in the camera view
+                        S['scan_at'], S['task_msg'] = now + tcfg.get('scan_delay_s', 2.0), 'HMI: scanning inbound...'
+                    elif do == 'ship':
+                        truck_left(S)
+                    elif do == 'pause':
+                        S['paused'] = not S['paused']
+            if S.get('scan_at') is not None and now >= S['scan_at']:
+                S['scan_at'] = None
+                scan_now(robots, omap, cfg, S, color, cal)
             for R in live:
                 crossdock_convert(R, omap, S, cfg['tasks'], now, live)
                 handle_events(R, omap, now)
@@ -685,6 +849,8 @@ def main():
                 R.car.set(*R.last_cmd)
 
             record_metrics(robots, S)
+            if hmi is not None:
+                hmi.publish(hmi_state(robots, S, now))
             n += 1
             fps = 0.9 * fps + 0.1 / max(1e-3, now - t_prev)
             t_prev = now
@@ -710,9 +876,9 @@ def main():
                 elif k == ord('p'):                    # switch assignment policy: least travel time <-> random
                     S['policy'] = 'random' if S['policy'] == 'eta' else 'eta'
                 elif k == ord('o'):                    # outbound truck left: the right column is empty again
-                    for it in S.get('items', []):
-                        if it['state'] == 'shipped':
-                            it.update(state='gone', slot=None)
+                    truck_left(S)
+                elif k in (ord('l'), 13):              # worker confirms load / unload of the selected car
+                    confirm_job(R, now)
                 elif k == ord('c'):
                     cancel_job(R)
                     R.goal = R.path = R.job = None
@@ -735,6 +901,8 @@ def main():
         for R in robots:
             if R.car is not None:
                 R.car.close()                          # always send stop
+        if hmi is not None:
+            hmi.close()
         if cam is not None:
             cam.stop()
         if a.snapshot and last is not None:
