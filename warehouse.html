@@ -1,0 +1,83 @@
+<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiCar Warehouse</title><style>
+*{box-sizing:border-box}body{margin:0;background:#101923;color:#e2e8f0;font:16px system-ui,sans-serif}header,footer{padding:18px 28px}header{display:flex;justify-content:space-between;align-items:center}h1{margin:0;font-size:25px}small{color:#94a3b8}button,select{background:#263747;color:white;border:1px solid #53677a;border-radius:6px;padding:9px}main{display:grid;grid-template-columns: minmax(0,3fr) minmax(240px,1fr);gap:16px;padding:0 24px}section,aside{background:#172532;border:1px solid #344657;border-radius:12px;padding:16px}svg{width:100%;display:block}p{line-height:1.6}#log{font-size:14px;white-space:pre-wrap;max-height:300px;overflow:auto} .warn{color:#fda4af} @media(max-width:800px){main{grid-template-columns:1fr}}
+</style><header><div><h1>WAREHOUSE / 01</h1><small>물류 공간 시각화 · PiCar</small></div><div><a href="/" style="color:#94a3b8;margin-right:12px">작업자 화면</a><select id="mode"><option value="live">실시간 WES</option><option value="demo">오류 UI 데모 (가상)</option></select> <span id="status">연결 대기</span></div></header><main><section><svg id="map" viewBox="0 0 900 600"></svg><small>□ 예약 슬롯 · 실선 물품 = WES 기록 · 로봇 위치 = 카메라 추정값 (실시간 모드)</small></section><aside><h2>재고 및 이벤트</h2><p id="summary"></p><div id="controls" hidden><select id="fault"><option value="normal">정상</option><option value="swap">Misplacement</option><option value="missing">Short Pick</option><option value="stale">Stale Task (목적지 점유 예시)</option></select><p><button id="verify">검증 결과 예시 표시</button></p><small>가상 데이터만 변경하며 로봇을 제어하지 않습니다.</small></div><p id="detail"></p><div id="log"></div></aside></main><footer><small>실시간 모드의 재고는 WES 기록이며 독립적인 물품 ID 검증 결과가 아닙니다.</small></footer><script>
+const $=id=>document.getElementById(id), ns='http://www.w3.org/2000/svg';let last=null, verified=false, events=[], prev=new Map(), connected=false;
+let hidden=new Set(), physicalPositions={}, leftBehind=[], injecting=false, seenSwaps=new Set();
+const experiments={z:['disappear','소실'],x:['swap','위치 교환'],c:['leave_behind','출고 잔류'],v:['relocate','같은 라인 이동']};
+$('log').insertAdjacentHTML('beforebegin', '<p>Z 입고 물품 소실 · X 위치 교환 · C 출고 물품 잔류 · V 같은 라인에서 물품 이동</p><p id="injection-note"></p><div id="missing-alerts" role="alert" aria-live="assertive" class="warn"></div><div id="swap-alerts" role="alert" aria-live="assertive" class="warn" style="white-space:pre-wrap"></div>');
+document.addEventListener('keydown', async e=>{
+  const key=e.key.toLowerCase();
+  if(!Object.hasOwn(experiments,key)||e.repeat||e.ctrlKey||e.altKey||e.metaKey||e.isComposing||
+     ['INPUT','SELECT','TEXTAREA','BUTTON'].includes(e.target.tagName)||e.target.isContentEditable||
+     $('mode').value!=='live'||!connected||injecting)return;
+  e.preventDefault();injecting=true;
+  const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),2000);
+  try{
+    const [action,label]=experiments[key];
+    const r=await fetch('/simulation/'+action,{method:'POST',signal:controller.signal});
+    if(!r.ok)throw Error('injection unavailable');
+    $('injection-note').textContent=label+' 실험 요청됨';
+  }catch(e){$('injection-note').textContent='실험 요청 실패 · 연결 상태를 확인하세요.';}
+  finally{clearTimeout(timeout);injecting=false;}
+});
+function el(tag,attrs,text){let n=document.createElementNS(ns,tag);for(let [k,v] of Object.entries(attrs))n.setAttribute(k,v);if(text!=null)n.textContent=text;$('map').append(n);return n}
+const rect=(x,y,w,h,fill,stroke='#526477',extra={})=>el('rect',{x,y,width:w,height:h,rx:8,fill,stroke,...extra});const txt=(x,y,t,fill='#e2e8f0',size=17)=>el('text',{x,y,fill,'font-size':size,'text-anchor':'middle'},t);
+function demo(){let slots={storage:[[1.6,.45],[1.6,1.2],[1.6,1.95]],outbound:[[2.8,.45],[2.8,1.2],[2.8,1.95]]};return {slots,flow:'demo',policy:'eta',robots:['B2','4WD','VAC'].map((name,i)=>({name,pose:[.35,1.55-i*.55,0],path:[]})),items:['A','B','C'].map((label,i)=>({label,xy:slots.storage[i],slot:slots.storage[i],state:'stored'}))}}
+function render(w){$('map').replaceChildren();let all=[...Object.values(w.slots).flat(),...w.robots.flatMap(r=>r.pose?[r.pose]:[]),...w.items.map(i=>i.xy).filter(Boolean)];let xmin=Math.min(0,...all.map(p=>p[0]-.25)),ymin=Math.min(0,...all.map(p=>p[1]-.25)),xmax=Math.max(3.2,...all.map(p=>p[0]+.25)),ymax=Math.max(2.4,...all.map(p=>p[1]+.25));let scale=Math.min(790/(xmax-xmin),490/(ymax-ymin)), P=p=>[55+(p[0]-xmin)*scale,550-(p[1]-ymin)*scale];rect(15,40,870,530,'#1c2d39');for(let x=40;x<880;x+=30)el('line',{x1:x,y1:42,x2:x,y2:568,stroke:'#273b49'});txt(110,28,'입고 / 대기');txt(450,28,'보관');txt(760,28,'출고');let isDemo=$('mode').value==='demo', f=isDemo?$('fault').value:'normal';let equal=(a,b)=>a&&b&&Math.hypot(a[0]-b[0],a[1]-b[1])<.001;
+for(let [kind,slots] of Object.entries(w.slots))slots.forEach((p,i)=>{let [x,y]=P(p),item=w.items.find(t=>!t.carried&&equal(t.slot,p)),reserve=w.items.find(t=>equal(t.target,p)),expected=item?.label||'EMPTY',actual=isDemo?expected:(w.items.find(t=>!t.carried&&!hidden.has(t.label)&&equal(physicalPositions[t.label]||t.slot,p))?.label||leftBehind.find(t=>equal(t.slot,p))?.label||'EMPTY');if(isDemo&&kind==='storage'){if(f==='swap'&&i<2)actual=i===0?'B':'A';if(f==='missing'&&i===0)actual='EMPTY'}if(isDemo&&kind==='outbound'&&f==='stale'&&i===0)actual='X';let err=isDemo&&actual!==expected;rect(x-44,y-38,88,76,err&&!verified?'#512a35':kind==='storage'?'#314353':'#164137',err&&!verified?'#fb7185':'#72908d',{'stroke-width':err&&!verified?3:1,'stroke-dasharray':reserve&&!item?'6 4':'none'});txt(x,y-20,(kind==='storage'?'S':'O')+(i+1),'#cbd5e1',13);txt(x,y+4,actual,err&&!verified?'#fda4af':'#fff',20);txt(x,y+24,isDemo?(verified?'기록: '+actual:'기록: '+expected):reserve?'예약 '+reserve.label:'WES 기록','#a8b9c8',11)});
+for(let r of w.robots){if(!r.pose)continue;let [x,y]=P(r.pose),c=({B2:'#22d3ee','4WD':'#facc15',VAC:'#e879f9'})[r.name]||'#fff';if(r.path?.length)el('polyline',{points:r.path.map(p=>P(p).join(',')).join(' '),fill:'none',stroke:c,'stroke-width':2,'stroke-dasharray':'5 4'});rect(x-21,y-15,42,30,'#101923',c,{'stroke-width':2});txt(x,y+5,r.name,c,12);let carried=w.items.filter(i=>i.carried&&i.robot===r.name);if(carried.length)txt(x,y-23,carried.map(i=>i.label).join(','),c,14)}
+for(let i of w.items.filter(i=>!i.slot&&!i.carried&&i.xy&&(!hidden.has(i.label)||isDemo))){let [x,y]=P(isDemo?i.xy:(physicalPositions[i.label]||i.xy));rect(x-13,y-13,26,26,'#ad8152');txt(x,y+5,i.label,'white',14)}$('summary').textContent=`${w.flow} / ${w.policy} · 물품 ${w.items.length}개`; $('detail').textContent=isDemo?(f==='normal'?'정상 재고 예시':verified?'검증 결과 예시: 관측값으로 기록 갱신 (실제 복구 아님)':'가상 재고 불일치: '+f):'실시간 WES 상태 · 독립 재고 검증 미연동';}
+function update(){
+  const isDemo=$('mode').value==='demo';
+  $('missing-alerts').textContent=isDemo?'':(last?.reports||[]).slice(-10).reverse().map(r=>r.message).join('\n');
+  const positionReports=[...(last?.misplacements||[]),...(last?.position_reports||[])];
+  $('swap-alerts').textContent=isDemo?'':positionReports.sort((a,b)=>b.time-a.time).slice(0,10).map(r=>r.message).join('\n');
+  $('missing-alerts').style.whiteSpace='pre-wrap';
+  $('injection-note').hidden=isDemo;
+  $('status').textContent=isDemo?'가상 데모':connected?'LIVE':'연결 없음 / 마지막 상태';
+  $('log').textContent=isDemo?'':events.join('\n');
+  if(isDemo)render(demo());
+  else if(last){render(last);if(last.paused)$('summary').textContent+=' · 전체 정지';
+    if(last.missing_count)$('summary').textContent+=' · 분실 '+last.missing_count+'개';}
+  else{$('map').replaceChildren();$('summary').textContent='실시간 상태 대기 중';$('detail').textContent='WES가 실행되면 창고 상태를 표시합니다.'}
+}
+$('mode').onchange=()=>{$('controls').hidden=$('mode').value!=='demo';verified=false;update()};
+$('fault').onchange=()=>{verified=false;update()};
+$('verify').onclick=()=>{verified=true;update()};
+function record(label, text){events.unshift(new Date().toLocaleTimeString()+'  '+label+'  '+text);events.length=Math.min(events.length,20)}
+async function poll(){
+  const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),2000);
+  try{
+    const [r,physical]=await Promise.all([
+      fetch('/state',{cache:'no-store',signal:controller.signal}),
+      fetch('/simulation/state',{cache:'no-store',signal:controller.signal})]);
+    if(!r.ok||!physical.ok)throw Error('state unavailable');
+    const s=await r.json();
+    if(!s.warehouse)throw Error('warehouse unavailable');
+    const world=await physical.json();
+    hidden=new Set(world.hidden);physicalPositions=world.positions||{};leftBehind=world.left_behind||[];
+    last=s.warehouse;connected=true;
+    for(const report of last.misplacements||[]){
+      const key=JSON.stringify([report.id,report.time,report.label]);
+      if(!seenSwaps.has(key)){record(report.label,report.message);seenSwaps.add(key);}
+    }
+    for(const report of last.position_reports||[]){
+      const key=JSON.stringify(['position',report.id,report.time]);
+      if(!seenSwaps.has(key)){record(report.robot,report.message);seenSwaps.add(key);}
+    }
+    const next=new Map();
+    for(const i of last.items){
+      const k=JSON.stringify([i.state,i.slot,i.target,i.robot,i.carried,i.direct,i.converted]);
+      if(prev.get(i.label)!==k)record(i.label,i.state+(i.converted?' / CROSS-DOCK':''));
+      next.set(i.label,k);
+    }
+    for(const label of prev.keys())if(!next.has(label)){
+      const report=(last.reports||[]).find(r=>r.label===label);
+      record(label,report?report.message:'출고 완료 / 목록에서 제외');
+    }
+    prev=next;
+  }catch(e){connected=false}
+  finally{clearTimeout(timeout);update();setTimeout(poll,400)}
+}
+update();poll();
+</script></html>

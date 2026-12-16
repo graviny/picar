@@ -27,6 +27,8 @@ import calib
 from camera import Camera
 from controller import make_follower
 from hmi import HMI
+from warehouse_state import warehouse_state
+from warehouse_simulation import report_missing
 from localization import Localizer, TagDetector
 from obstacle_map import ObstacleMap
 from picar_client import PicarClient, SimCar, VacuumClient
@@ -141,7 +143,7 @@ def update_plan(R, omap, pc, now):
             R.f.set_path(R.path)
 
 
-def control(R, robots, omap, paused, now):
+def control(R, robots, omap, paused, now, S=None, simulation=None):
     R.la = None
     if R.manual:
         return R.man
@@ -185,7 +187,7 @@ def control(R, robots, omap, paused, now):
     if done:
         R.goal, R.path, R.msg = None, None, 'GOAL reached'
         R.stall = None
-        advance_job(R, now)
+        advance_job(R, now, S, simulation, robots)
         return 0, 0
 
     # 1) never drive into another robot that is working (moving/loading) right ahead of us.
@@ -279,7 +281,7 @@ def scan_items(robots, omap, tc, S, tags_xy=(), color_items=()):
     between pink/red/orange/gray with the light and the visible face, even after white-balancing."""
     items = S.setdefault('items', [])
     # boxes we already know (incl. ones sitting in slots) and slots a box is on its way to
-    known = [it['xy'] for it in items if it['state'] != 'gone' and not it.get('carried')]
+    known = [it['xy'] for it in items if it['state'] not in ('gone', 'missing') and not it.get('carried')]
     known += [it['target'] for it in items if it['target']]
     if tc.get('confirm') != 'button':                # timer mode: the physical demo boxes stay put at the bottom.
         known += [sp['xy'] for sp in S.get('spawn', [])]   # button mode: people really move them, a box there is new
@@ -288,6 +290,8 @@ def scan_items(robots, omap, tc, S, tags_xy=(), color_items=()):
     found.sort(key=lambda f: f[0])                   # left to right on screen: A, B, C... and keys 5, 6, 7...
     new = 0
     for cx, cy, r in found:
+        if S.get('crossdock_test') and len(items) >= 2:
+            break
         if any(math.dist((cx, cy), k) < tc['same_item_m'] for k in known):
             continue
         if any(math.dist((cx, cy), k) < tc['floor_tag_ignore_m'] for k in tags_xy):
@@ -309,6 +313,8 @@ def scan_items(robots, omap, tc, S, tags_xy=(), color_items=()):
 def respawn(S, k):
     """Keys 5,6,7,8,9,0: put demo box k (0-5) back on the floor as a NEW inbound item, at its original spot,
     without anyone placing a new box. Skipped if an item is still waiting/being picked there."""
+    if S.get('crossdock_test'):
+        return
     spawn = S.get('spawn', [])
     if k >= len(spawn):
         S['task_msg'] = f'no demo box #{k + 1} (press t first)'
@@ -361,13 +367,18 @@ def dispatch(robots, omap, tc, S, now):
     """Queued jobs (inbound -> storage, outbound -> outbound column) to free robots, min total travel TIME
     from where each robot is now. A job waits if its column has no free slot."""
     items = S.get('items', [])
-    for it in items:
+    test = S.get('crossdock_test')
+    for it in (() if test else items):
         # flow 'store': a box ships store_wait_s after it was STORED.
         # flows 'order'/'crossdock': each box's outbound order is released store_wait_s after it ARRIVED
         it['ordered'] = now - (it['since'] if S['flow'] == 'store' else it['t_in']) >= tc['store_wait_s']
         if it['state'] == 'stored' and it['ordered']:
             it['state'] = 'outbound'
-    queued = [it for it in items if it['state'] in QUEUED]
+    queued = [it for it in items if it['state'] in QUEUED and now >= it.get('retry_after', 0)]
+    if test:
+        # Keep the first box on the rack and start the second only after it is visible there.
+        queued = [it for it in items[:2] if it['state'] == 'inbound'
+                  and (it is items[0] or items[0]['state'] == 'stored')]
     free = {R.name: R.pose[:2] for R in robots if is_free(R)}
     if not queued or not free:
         return
@@ -375,18 +386,39 @@ def dispatch(robots, omap, tc, S, now):
     by_name = {R.name: R for R in robots}
     eta = lambda name, it: by_name[name].travel_time(it[:2])
     cand = [(*it['xy'], it['r']) for it in queued]
-    pairs = assign_random(free, cand, S['rng']) if S['policy'] == 'random' else assign(free, cand, eta)
+    # Reserve the observed box for the robot already standing at it before global matching.
+    pairs = {}
+    for i, it in enumerate(queued):
+        name = it.get('preferred_robot')
+        if name in free and name not in pairs:
+            pairs[name] = i
+    remaining = [i for i, it in enumerate(queued) if i not in pairs.values()
+                 and not it.get('preferred_robot')]
+    available = {name: xy for name, xy in free.items() if name not in pairs}
+    if remaining and available:
+        candidates = [cand[i] for i in remaining]
+        matches = (assign_random(available, candidates, S['rng']) if S['policy'] == 'random'
+                   else assign(available, candidates, eta))
+        pairs.update({name: remaining[i] for name, i in matches.items()})
     for name, i in pairs.items():
         R, it = by_name[name], queued[i]
         moving, column = QUEUED[it['state']]
+        if it.get('recovery_outbound'):
+            moving, column = 'to_outbound', 'outbound'
         # dynamic cross-dock (graviny/capstone experiment/cross-dock-20261213, dynamic_cross_dock): an inbound
         # box whose order is already waiting goes straight to a free outbound slot instead of into storage
         direct_slot = None
-        if S['flow'] == 'crossdock' and it['state'] == 'inbound' and it['ordered']:
+        if not test and S['flow'] == 'crossdock' and it['state'] == 'inbound' and it['ordered']:
             direct_slot = xdock_cheaper(R, it['xy'], robots, S, tc, taken)
             if direct_slot is not None:
                 moving, column, it['direct'] = 'to_outbound', 'outbound', True
-        slots = [direct_slot] if direct_slot else [s for s in S['slots'][column] if s not in taken]
+        reserved = it['target'] if it.get('recovery_outbound') else None
+        if reserved is not None:
+            slots = [reserved]
+        elif direct_slot is not None:
+            slots = [direct_slot]
+        else:
+            slots = [s for s in S['slots'][column] if s not in taken]
         if not slots:
             R.msg = f"{it['label']}: {column} column full"
             continue
@@ -399,16 +431,24 @@ def dispatch(robots, omap, tc, S, now):
         # put down BESIDE the slot (all slots are no-go zones), on the side we arrive from
         drop = standoff((*slot, tc['slot_block_m']), it['xy'], R.infl, omap, R.r['radius_m'], tc['gap_m'],
                         all_slots, R.r['radius_m'] + 0.1)
-        if goal is None or drop is None:
+        at_pickup = it.get('pickup_robot') == name
+        if (goal is None and not at_pickup) or drop is None:
             R.msg = f"{it['label']}: no free spot {'around it' if goal is None else 'at ' + column}"
             continue
         taken.add(slot)
         it.update(state=moving, robot=name, target=slot)
         it.setdefault('who', []).append(name)
         eta_s = R.travel_time(it['xy'])                # before the job is set (start-up cost depends on it)
-        R.set_goal(goal)
-        R.job = {'item': it, 'label': it['label'], 'phase': 'to_item', 'drop': drop, 'until': 0.0,
+        if at_pickup:
+            R.goal = R.path = None
+        else:
+            R.set_goal(goal)
+        until = now + (math.inf if R.confirm == 'button' else R.load_s) if at_pickup else 0.0
+        R.job = {'item': it, 'label': it['label'], 'phase': 'loading' if at_pickup else 'to_item',
+                 'drop': drop, 'until': until,
                  'from': it['slot']}                 # pick-up slot (None = inbound area), for the worker screen
+        for key in ('retry_after', 'recovery_outbound', 'preferred_robot', 'pickup_robot'):
+            it.pop(key, None)
         R.msg = f"-> {it['label']} for {column} (eta {eta_s:.0f}s)"
 
 
@@ -441,31 +481,64 @@ def crossdock_convert(R, omap, S, tc, now, robots=()):
     already taking an inbound box to storage gets its destination switched to a free outbound slot as soon as
     that box's order is released. No extra trip: storage is skipped."""
     j = R.job
-    if S['flow'] != 'crossdock' or j is None or j['phase'] not in ('loading', 'to_drop'):
+    if S['flow'] != 'crossdock' or j is None or j['phase'] not in ('loading', 'to_drop') or R.pose is None:
         return
     it = j['item']
-    if it['state'] != 'to_storage' or now - it['t_in'] < tc['store_wait_s']:
+    if it['state'] != 'to_storage':
+        return
+    test = S.get('crossdock_test')
+    if test:
+        if (S['paused'] or R.manual or len(S['items']) < 2 or it is not S['items'][1]
+                or j['phase'] != 'to_drop' or R.path is None):
+            return
+        start = j.setdefault('test_departure', R.pose[:2])
+        if not test.get('order') and math.dist(start, R.pose[:2]) < .10:
+            return
+        if not test.get('order'):
+            test['order'] = {'label': it['label'], 'robot': R.name,
+                             'rack': slot_name(S, it['target']), 'outbound': None}
+    elif now - it['t_in'] < tc['store_wait_s']:
         return
     taken = {s for o in S['items'] if o['state'] != 'gone' and o is not it for s in (o['slot'], o['target']) if s}
-    slot = xdock_cheaper(R, R.pose[:2], robots or [R], S, tc, taken)
-    if slot is None:
-        return                                       # outbound full, or storage is cheaper: keep going
+    if test:
+        candidates = sorted((s for s in S['slots']['outbound'] if s not in taken),
+                            key=lambda s: math.dist(R.pose[:2], s))
+    else:
+        slot = xdock_cheaper(R, R.pose[:2], robots or [R], S, tc, taken)
+        candidates = [] if slot is None else [slot]
     all_slots = S['slots']['storage'] + S['slots']['outbound']
-    drop = standoff((*slot, tc['slot_block_m']), R.pose[:2], R.infl, omap, R.r['radius_m'], tc['gap_m'],
-                    all_slots, R.r['radius_m'] + 0.1)
-    if drop is None:
+    for slot in candidates:
+        drop = standoff((*slot, tc['slot_block_m']), R.pose[:2], R.infl, omap, R.r['radius_m'], tc['gap_m'],
+                        all_slots, R.r['radius_m'] + 0.1)
+        if drop is not None:
+            break
+    else:
         return
     it.update(state='to_outbound', target=slot, direct=True, converted=True)
     j['drop'] = drop
     if j['phase'] == 'to_drop':
         R.set_goal(drop)
     R.msg = f"cross-dock: {it['label']} -> outbound"
+    if test:
+        test['order']['outbound'] = slot_name(S, slot)
 
 
-def advance_job(R, now):
+def advance_job(R, now, S=None, simulation=None, robots=()):
     """Called when the robot reaches its goal."""
     j = R.job
     if j is None:
+        return
+    if (j['phase'] == 'to_item' and simulation is not None and S is not None
+            and simulation.report_swap_at_pickup(R, robots or [R], S, now)):
+        return
+    if simulation is not None and S is not None:
+        if j['phase'] == 'to_item' and simulation.report_relocation_at_pickup(R, S, now):
+            return
+        if j['phase'] == 'to_drop' and simulation.report_blocked_drop(R, S, now):
+            return
+    if (j['phase'] == 'to_item' and simulation is not None and S is not None
+            and simulation.absent_at_pickup(j['label'])):
+        report_missing(R, S, now)
         return
     wait = math.inf if R.confirm == 'button' else R.load_s
     if j['phase'] in ('to_item', 'to_drop'):
@@ -515,6 +588,9 @@ def hmi_rows(robots, S):
                 state, text = 'moving', f'{src} → {box} 가지러 이동 중'
             elif j['phase'] == 'to_drop':
                 state, text = 'moving', f'{box} 싣고 → {dst} 이동 중'
+            elif j['phase'] in ('blocked_drop', 'relocated_pickup'):
+                state, phase = 'reporting', '하역 칸 정리 대기' if j['phase'] == 'blocked_drop' else '픽업 위치 정정'
+                text = phase
             elif j.get('ok') is not None:
                 state, text = 'go', ('적재 확인!' if j['phase'] == 'loading' else '하역 확인!') + f' {R.depart_s:.0f}초 후 출발'
             elif j['phase'] == 'loading':
@@ -524,6 +600,8 @@ def hmi_rows(robots, S):
         elif j is not None and j['phase'] == 'to_home':
             state, text = 'moving', '대기 위치로 복귀 중'
             route = {'box': '', 'src': '', 'dst': '대기 위치', 'at': ''}
+        elif j is not None and j['phase'] == 'reconcile':
+            state, text, phase = 'reporting', '물품 위치 불일치 보고됨 · 1초 후 재배정', '위치 정정'
         rows.append({'name': R.name, 'state': state, 'phase': phase, 'text': text, 'depart_s': R.depart_s,
                      'online': R.car is not None and R.car.connected, 'alert': robot_alert(R), **route})
     return rows
@@ -551,7 +629,7 @@ def hmi_items(robots, S, now):
     out = []
     for it in reversed(S.get('items', [])):
         st = it['state']
-        if st == 'gone':
+        if st in ('gone', 'missing'):
             continue
         j = jobs.get(it['robot']) if it['robot'] else None
         where = slot_name(S, it['slot']) if it['slot'] else '입고장'
@@ -561,6 +639,8 @@ def hmi_items(robots, S, now):
         elif st == 'stored':                         # same countdown as the camera screen (depends on --flow)
             ref = it['since'] if S['flow'] == 'store' else it['t_in']
             stage, note = '보관', f"출고까지 {max(0.0, S['store_wait_s'] - (now - ref)):.0f}초"
+            if S.get('crossdock_test'):
+                note = '랙에 보관 중'
         elif st == 'outbound':
             stage, note = '보관', '출고할 로봇 기다리는 중'
         elif st == 'shipped':
@@ -580,27 +660,62 @@ def hmi_items(robots, S, now):
     counts = {'in': sum(i['state'] in ('inbound', 'to_storage') for i in items),
               'stored': sum(i['state'] in ('stored', 'outbound', 'to_outbound') for i in items),
               'out': sum(i['state'] == 'shipped' for i in items),
-              'gone': sum(i['state'] == 'gone' for i in items)}
+              'gone': sum(i['state'] == 'gone' for i in items),
+              'missing': sum(i['state'] == 'missing' for i in items)}
     return out, counts
 
 
 def hmi_state(robots, S, now):
     items, counts = hmi_items(robots, S, now)
+    warehouse = warehouse_state(robots, S)
     taken = {s for it in S.get('items', []) if it['state'] != 'gone' for s in (it['slot'], it['target']) if s}
     scan = S.get('last_scan')
+    test = S.get('crossdock_test')
+    demo = None
+    if test:
+        registered = S.get('items', [])[:2]
+        demo = {'boxes': [{'label': it['label'], 'state': it['state'], 'carried': bool(it.get('carried')),
+                           'slot': slot_name(S, it['slot']) if it['slot'] else None}
+                          for it in registered],
+                'order': dict(test['order']) if test.get('order') else None}
     return {'robots': hmi_rows(robots, S), 'items': items, 'counts': counts, 'paused': S['paused'],
             'scanning': S.get('scan_at') is not None,
             'scan': None if scan is None or now - scan[0] > 6 else scan[1],
             'outbound_full': all(s in taken for s in S['slots']['outbound']),
-            'storage_full': all(s in taken for s in S['slots']['storage'])}
+            'storage_full': all(s in taken for s in S['slots']['storage']),
+            'missing_reports': warehouse['reports'],
+            'misplacement_reports': warehouse['misplacements'],
+            'position_reports': warehouse['position_reports'],
+            'crossdock_test': demo,
+            'warehouse': warehouse}
 
 
-def job_tick(R, now):
+def job_tick(R, now, S=None, simulation=None, omap=None, tc=None):
     """After the loading pause head for the target slot; after the unloading pause the box counts as there."""
     j = R.job
     if j is None or now < j['until']:
         return
-    if j['phase'] == 'loading':
+    if j['phase'] == 'reconcile':
+        R.job = None
+    elif j['phase'] == 'relocated_pickup':
+        if S['paused'] or R.pose is None or R.manual:
+            return
+        it = j['item']
+        radius = max(it['r'], tc['slot_block_m']) if it['slot'] else it['r']
+        slots = S['slots']['storage'] + S['slots']['outbound']
+        goal = standoff((*it['xy'], radius), R.pose[:2], R.infl, omap, R.r['radius_m'],
+                        tc['gap_m'], slots, R.r['radius_m'] + 0.1)
+        if goal is not None:
+            R.set_goal(goal)
+            j['phase'] = 'to_item'
+    elif j['phase'] == 'blocked_drop':
+        if S['paused'] or R.pose is None or R.manual:
+            return
+        j['until'] = now + 1
+        if simulation.blocked_drop(S, j['item']['target']) is None:
+            R.set_goal(j['drop'])
+            j.update(phase='to_drop', until=0)
+    elif j['phase'] == 'loading':
         j['item']['slot'] = None                     # picked up: its old slot is empty now (no longer blocked)
         j['item']['carried'] = True                  # timer mode: the box counts as loaded when the wait ends
         R.set_goal(j['drop'])
@@ -675,7 +790,7 @@ def draw(img, cal, omap, robots, active, paused, fps, S):
         u, v = P(o.home)
         cv2.circle(img, (u, v), 16, o.color, 1, cv2.LINE_AA)
         cv2.putText(img, 'H', (u - 6, v + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, o.color, 1, cv2.LINE_AA)
-    items = [it for it in S.get('items', []) if it['state'] != 'gone']
+    items = [it for it in S.get('items', []) if it['state'] not in ('gone', 'missing')]
     in_slot = {it['slot']: it for it in items if it['slot']}
     for column, tag, scol in (('storage', 'S', (200, 200, 200)), ('outbound', 'O', (120, 220, 120))):
         for k, s in enumerate(S.get('slots', {}).get(column, [])):   # slot grid: S1.. middle, O1.. right
@@ -688,7 +803,9 @@ def draw(img, cal, omap, robots, active, paused, fps, S):
         (cx, cy), r = it['xy'], it['r']
         ring = [(cx + r * math.cos(a), cy + r * math.sin(a)) for a in np.linspace(0, 2 * math.pi, 24)]
         cv2.polylines(img, [cal.floor2pix(ring).astype(np.int32)], True, col, 2, cv2.LINE_AA)
-        if it['state'] == 'stored':
+        if it['state'] == 'stored' and S.get('crossdock_test'):
+            label = f"{it['label']} stored (demo)"
+        elif it['state'] == 'stored':
             ref = it['since'] if S['flow'] == 'store' else it['t_in']   # order released store_wait_s after ref
             wait = max(0.0, S['store_wait_s'] - (S['now'] - ref))
             label = f"{it['label']} stored {wait:.0f}s"
@@ -756,6 +873,7 @@ def main():
     ap.add_argument('--snapshot', help='save the last GUI frame to this file')
     ap.add_argument('--headless', action='store_true')
     ap.add_argument('--tasks', type=int, default=0, help='press t automatically at frame N (test)')
+    ap.add_argument('--test', action='store_true', help='compare rack storage and an outbound order released in transit')
     ap.add_argument('--policy', choices=['eta', 'random'], help='task assignment (default: config tasks.policy)')
     ap.add_argument('--flow', choices=['store', 'order', 'crossdock'],
                     help='store: ship store_wait_s after storing | order: an order is released store_wait_s after '
@@ -779,6 +897,9 @@ def main():
              slots={'storage': slot_grid(tcfg['storage']), 'outbound': slot_grid(tcfg['outbound'])},
              policy=a.policy or tcfg['policy'], rng=random.Random(tcfg['random_seed']),
              flow=a.flow or tcfg.get('flow', 'store'))
+    if a.test:
+        S.update(flow='crossdock', crossdock_test={'order': None})
+        print('Cross-dock demo: place two inbound boxes and press t or use the worker page to register them.')
 
     def on_mouse(ev, u, v, *_):
         if ev == cv2.EVENT_LBUTTONDOWN:
@@ -794,6 +915,7 @@ def main():
             S['hmi_url'] = hmi.urls()[0]
             print('worker HMI (open on the phone / tablet):', '  '.join(hmi.urls()),
                   ' | one robot full screen: add ?robot=' + robots[0].name)
+            print('warehouse WMS:', '  '.join(url + 'warehouse' for url in hmi.urls()))
         cam = Camera(cc)
         tags = TagDetector([r['tag_dict'] for r in cfg['robots']] + [cfg['floor_tags']['dict']])
         omap = ObstacleMap(cfg, cal, (cc['color_h'], cc['color_w']))
@@ -836,16 +958,25 @@ def main():
                         truck_left(S)
                     elif do == 'pause':
                         S['paused'] = not S['paused']
+                    elif do == 'disappear':
+                        hmi.simulation.disappear(robots, S)
+                    elif do == 'swap':
+                        hmi.simulation.swap(robots, S)
+                    elif do == 'leave_behind':
+                        hmi.simulation.leave_behind(S)
+                    elif do == 'relocate':
+                        hmi.simulation.relocate(robots, S, tcfg.get('inbound_area') or tcfg['area'])
             if S.get('scan_at') is not None and now >= S['scan_at']:
                 S['scan_at'] = None
                 scan_now(robots, omap, cfg, S, color, cal)
             for R in live:
                 crossdock_convert(R, omap, S, cfg['tasks'], now, live)
                 handle_events(R, omap, now)
-                job_tick(R, now)
+                job_tick(R, now, S, hmi.simulation if hmi is not None else None, omap, tcfg)
                 update_plan(R, omap, cfg['planner'], now)
                 R.learn_speed(now)
-                R.last_cmd = control(R, robots, omap, S['paused'], now)
+                R.last_cmd = control(R, robots, omap, S['paused'], now, S,
+                                     hmi.simulation if hmi is not None else None)
                 R.car.set(*R.last_cmd)
 
             record_metrics(robots, S)

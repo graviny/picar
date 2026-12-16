@@ -3,6 +3,12 @@ Runs in a background thread inside main.py (stdlib only, no extra install).
 
   GET  /              all robots on one page (worker's phone)
   GET  /?robot=B2     one robot full screen (tablet mounted on that robot)
+  GET  /warehouse    warehouse map, slot reservations, inventory and robot reports
+  POST /simulation/disappear  queue one inbound disappearance experiment (Z in WMS)
+  POST /simulation/swap       swap physical positions within inbound/storage lines (X)
+  POST /simulation/leave_behind  mark an outbound box departed while it remains on site (C)
+  POST /simulation/relocate      move a box within its inbound/storage line (V)
+  GET  /simulation/state      physical display only; never used by dispatch
   GET  /state         JSON the page polls every 0.3 s: {'robots': [...], 'items': [...], 'counts', ...}
   POST /confirm?robot=B2   = the load / unload button (a physical button on a Pi can call this too, see gpio_button.py)
   POST /action?do=scan     = [입고 등록]  (camera looks for new boxes, like a conveyor scanner)
@@ -15,11 +21,15 @@ import queue
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from warehouse_simulation import WarehouseSimulation
 
 
 class HMI:
     def __init__(self, port=8080, host='0.0.0.0'):
+        warehouse_page = Path(__file__).with_name('warehouse.html').read_text(encoding='utf-8')
+        self.simulation = WarehouseSimulation()
         self._data, self._lock, self._q, self._act = {'robots': []}, threading.Lock(), queue.Queue(), queue.Queue()
         hmi = self
 
@@ -41,6 +51,10 @@ class HMI:
                 if u.path == '/state':
                     with hmi._lock:
                         self._send(200, json.dumps(hmi._data, ensure_ascii=False), 'application/json; charset=utf-8')
+                elif u.path == '/simulation/state':
+                    self._send(200, json.dumps(hmi.simulation.snapshot()), 'application/json')
+                elif u.path in ('/warehouse', '/warehouse/'):
+                    self._send(200, warehouse_page, 'text/html; charset=utf-8')
                 elif u.path == '/':
                     self._send(200, PAGE, 'text/html; charset=utf-8')
                 else:
@@ -48,6 +62,11 @@ class HMI:
 
             def do_POST(self):
                 u = urlparse(self.path)
+                faults = {'/simulation/disappear': 'disappear', '/simulation/swap': 'swap',
+                          '/simulation/leave_behind': 'leave_behind', '/simulation/relocate': 'relocate'}
+                if u.path in faults:
+                    hmi._act.put(faults[u.path])
+                    return self._send(202, '{"ok": true}', 'application/json')
                 if u.path == '/action':
                     do = parse_qs(u.query).get('do', [''])[0]
                     ok = do in ('scan', 'ship', 'pause')
@@ -104,6 +123,7 @@ class HMI:
 
     def close(self):
         self.server.shutdown()
+        self.server.server_close()
 
 
 PAGE = r"""<!doctype html>
@@ -193,6 +213,18 @@ PAGE = r"""<!doctype html>
                        padding:10px 14px; border-radius:6px; cursor:pointer; }
   body.paused .paused-bar { display:flex; }
   body.paused .stop { visibility:hidden; }
+  .missing-banner { background:#B3261E; color:#fff; border:3px solid #7D1913;
+                    border-radius:6px; padding:20px; margin:0 0 16px; }
+  .missing-banner[hidden] { display:none; }
+  .missing-banner h2 { font-size:26px; margin:0 0 12px; }
+  .missing-banner p { font-size:19px; font-weight:700; line-height:1.5; margin:8px 0; }
+  .missing-banner small { display:block; font-size:14px; line-height:1.5; }
+  body.solo .missing-banner { margin:12px; }
+  .order-demo { background:var(--paper); border-left:5px solid var(--move);
+                border-radius:6px; margin:12px 0; padding:14px 18px; }
+  .order-demo h2 { font-size:18px; margin:0 0 8px; }
+  .order-demo p { margin:6px 0; }
+  .order-demo .released { color:#174C9D; font-weight:800; }
   .alert { grid-column:1 / -1; font-size:14px; font-weight:700; color:#B3261E; margin-top:-4px; }
 
   /* inbound / stock: the scanner side of the warehouse */
@@ -232,9 +264,13 @@ PAGE = r"""<!doctype html>
                                             .it.new { animation:none; } }
 </style></head>
 <body>
-<header><h1>작업자 화면</h1><div class="hd-r"><span id="conn">연결 중</span>
+<header><h1>작업자 화면</h1><div class="hd-r"><a href="/warehouse">창고 관리</a><span id="conn">연결 중</span>
   <button class="stop" data-do="pause">전체 정지</button></div></header>
 <div class="paused-bar"><span>모든 로봇이 멈춰 있습니다</span><button data-do="pause">다시 시작</button></div>
+<section id="missing-banner" class="missing-banner" role="alert" aria-live="assertive" hidden></section>
+<section id="misplacement-banner" class="missing-banner" role="alert" aria-live="assertive" hidden></section>
+<section id="position-banner" class="missing-banner" role="alert" aria-live="assertive" hidden></section>
+<section id="order-demo" class="order-demo" aria-live="polite" hidden></section>
 <main id="tasks"></main>
 <section class="rows-wrap"><div class="rows" id="rows"></div></section>
 <section class="stock">
@@ -256,6 +292,78 @@ if (solo) document.body.classList.add('solo');
 const WAIT = s => s === 'wait_load' || s === 'wait_unload';
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 let prev = {}, sig = '', sigStock = '';
+const missingSeen = new Set();
+
+function missing(d) {
+  const reports = (d.missing_reports || []).filter(r => !solo || r.robot === solo);
+  const banner = document.getElementById('missing-banner');
+  banner.hidden = !reports.length;
+  banner.innerHTML = reports.length ? '<h2>물품이 없어졌습니다</h2>'
+    + reports.slice(-5).reverse().map(r => `<p>${esc(r.robot)}: 물품 <strong>${esc(r.label)}</strong>을 픽업 위치에서 찾지 못했습니다.</p>`).join('')
+    + '<small>로봇이 현장에 도착해 물품 없음을 보고했습니다. 분실 처리되었으며 해당 물품의 운반 작업은 종료되었습니다.</small>' : '';
+  let fresh = false;
+  for (const r of reports) {
+    const key = JSON.stringify([r.id, r.time, r.robot, r.label]);
+    if (!missingSeen.has(key)) { missingSeen.add(key); fresh = true; }
+  }
+  if (fresh) chime();
+}
+
+function misplaced(d) {
+  const reports = (d.misplacement_reports || []).filter(r => !solo || r.robot === solo);
+  const banner = document.getElementById('misplacement-banner');
+  banner.hidden = !reports.length;
+  banner.innerHTML = reports.length ? '<h2>물품 위치가 다릅니다</h2>'
+    + reports.slice(-5).reverse().map(r => `<p>${esc(r.robot)}: 물품 ${esc(r.label)} 위치에서 <strong>${esc(r.actual)}</strong>을 발견했습니다.</p>`).join('')
+    + '<small>위치를 정정했습니다. 보고 후 1초간 대기한 뒤 현장 로봇이 실제 물품의 출고 운반을 우선 배정받습니다.</small>' : '';
+  let fresh = false;
+  for (const r of reports) {
+    const key = JSON.stringify(['swap', r.id, r.time, r.robot, r.label]);
+    if (!missingSeen.has(key)) { missingSeen.add(key); fresh = true; }
+  }
+  if (fresh) chime();
+}
+
+function positionAlerts(d) {
+  const reports = (d.position_reports || []).filter(r => !solo || r.robot === solo);
+  const banner = document.getElementById('position-banner');
+  const html = reports.length ? '<h2>픽업·하역 위치 오류</h2>'
+    + reports.slice(-5).reverse().map(r => `<p>${esc(r.message)}</p>`).join('') : '';
+  if (banner.innerHTML !== html) banner.innerHTML = html;
+  banner.hidden = !reports.length;
+  let fresh = false;
+  for (const report of reports) {
+    const key = JSON.stringify(['position', report.id, report.time]);
+    if (!missingSeen.has(key)) { missingSeen.add(key); fresh = true; }
+  }
+  if (fresh) chime();
+}
+
+function showOrderDemo(d) {
+  const panel = document.getElementById('order-demo');
+  const demo = d.crossdock_test;
+  panel.hidden = !demo;
+  if (!demo) return;
+  const [first, second] = demo.boxes;
+  const order = demo.order;
+  const firstStatus = first?.state === 'stored' ? `랙 ${esc(first.slot)}에 보관 완료`
+    : first ? '입고장에서 랙으로 이동' : '입고 등록 대기';
+  let secondStatus = '입고 등록 대기';
+  if (second) {
+    if (second.state === 'shipped') secondStatus = `출고 칸 ${esc(second.slot)}에 하역 완료`;
+    else if (order?.outbound) secondStatus = `출고 칸 ${esc(order.outbound)}으로 직행`;
+    else if (order) secondStatus = '출고 목적지 배정 대기';
+    else if (second.state === 'to_storage') secondStatus = second.carried
+      ? '랙으로 이동 중 · 출고 주문 대기' : '랙 보관 작업 배정 · 픽업 중';
+    else secondStatus = '첫 물품의 랙 보관 대기';
+  }
+  const html = '<h2>크로스도킹 비교</h2>'
+    + `<p>첫 번째 ${first ? '물품 ' + esc(first.label) + ' · ' : '· '}${firstStatus}</p>`
+    + `<p>두 번째 ${second ? '물품 ' + esc(second.label) + ' · ' : '· '}${secondStatus}</p>`
+    + (order ? `<p class="released">출고 주문 접수 · 물품 ${esc(order.label)} · ${esc(order.robot)}
+      ${order.outbound ? ` · 목적지 랙 ${esc(order.rack)} → 출고 ${esc(order.outbound)}` : ''}</p>` : '');
+  if (panel.innerHTML !== html) panel.innerHTML = html;
+}
 
 function chime() {                                   // a robot just started waiting (sound works after the first tap)
   try { const c = chime.c; if (c) { const o = c.createOscillator(), g = c.createGain();
@@ -282,17 +390,18 @@ function task(r) {
     </div></article>`;
 }
 function calm(r) {                                    // solo screen when this robot has nothing to ask
-  const where = r.state === 'moving' ? r.dst : '대기';
+  const where = r.state === 'reporting' ? r.phase : r.state === 'moving' ? r.dst : '대기';
   const ask = !r.online ? '로봇 위치를 찾는 중입니다'
+            : r.state === 'reporting' ? esc(r.text)
             : r.state === 'moving' ? (r.box ? `박스 ${esc(r.box)} 싣고 이동 중` : '대기 위치로 돌아가는 중') : '다음 작업을 기다리고 있습니다';
   return `<article class="task calm"><div class="tape"></div><div class="task-body">
     <div class="who"><b>${esc(r.name)}</b><span>${esc(r.phase)}</span></div>
     <div class="where">${esc(where)}</div><p class="ask">${ask}</p></div></article>`;
 }
 function row(r) {
-  const st = !r.online ? ['off', '오프라인'] : r.state === 'moving' ? ['moving', '이동 중'] : ['idle', '대기'];
+  const st = !r.online ? ['off', '오프라인'] : r.state === 'reporting' ? ['off', '오류 보고'] : r.state === 'moving' ? ['moving', '이동 중'] : ['idle', '대기'];
   const what = r.state === 'moving' && r.box ? `박스 <strong>${esc(r.box)}</strong> → ${esc(r.dst)}`
-             : r.state === 'moving' ? '대기 위치로' : '작업 없음';
+             : r.state === 'reporting' ? esc(r.text) : r.state === 'moving' ? '대기 위치로' : '작업 없음';
   return `<div class="row"><b>${esc(r.name)}</b><span class="r">${what}</span><span class="st ${st[0]}">${st[1]}</span>`
        + (r.alert ? `<span class="alert">${esc(r.alert)}</span>` : '') + `</div>`;
 }
@@ -323,6 +432,10 @@ function stock(d) {
   items.forEach(i => seen.add(i.label));
 }
 function render(d) {
+  missing(d);
+  misplaced(d);
+  positionAlerts(d);
+  showOrderDemo(d);
   document.body.classList.toggle('paused', !!d.paused);
   let rows = d.robots || [];
   if (solo) rows = rows.filter(r => r.name === solo);
